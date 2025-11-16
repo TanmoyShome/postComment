@@ -1,58 +1,71 @@
 import requests
 import os
 import pandas as pd
-import json
 from dotenv import load_dotenv
 
 load_dotenv()
 
-POST_ID=os.getenv('POST_ID')
-PAGE_ID=os.getenv('PAGE_ID')
-ACCESS_TOKEN=os.getenv('ACCESS_TOKEN')
-
+USER_ID = os.getenv('USER_ID')  # e.g., 1332280141918265
+POST_SUFFIX = os.getenv('POST_SUFFIX')  # e.g., 1329449195534693
+ACCESS_TOKEN = os.getenv('ACCESS_TOKEN')
 API_VERSION = "v24.0"
 
-def build_object_id(page_id, post_id):
-    # Using only POST_ID causes (#12). Use PAGE_ID_POST_ID for page posts.
-    return post_id if '_' in post_id else f"{page_id}_{post_id}"
+def build_object_id(user_id, post_suffix):
+    return f"{user_id}_{post_suffix}"
 
-object_id = build_object_id(PAGE_ID, POST_ID)
+object_id = build_object_id(USER_ID, POST_SUFFIX)
+print(f"Debug: Object ID = {object_id}")
 
-# Validate the object id first to surface clear errors early
-meta_url = f"https://graph.facebook.com/{API_VERSION}/{object_id}?fields=id,permalink_url&access_token={ACCESS_TOKEN}"
+# Test post access
+meta_url = f"https://graph.facebook.com/{API_VERSION}/{object_id}?fields=id,message,privacy&access_token={ACCESS_TOKEN}"
 meta_resp = requests.get(meta_url).json()
+print(f"Debug: Post meta response = {meta_resp}")
 if 'error' in meta_resp:
-    print("Graph API error (object lookup):", meta_resp['error']['message'])
-    print("Hint: Ensure this is a PAGE post and the token is a Page Access Token with pages_read_engagement.")
+    print("Graph API error (post lookup):", meta_resp['error']['message'])
     raise SystemExit(1)
+if meta_resp.get('privacy', {}).get('value') != 'EVERYONE':
+    print("Warning: Post privacy is not public—set to Public on Facebook.")
 
-# Fetch comments with pagination
-url = f"https://graph.facebook.com/{API_VERSION}/{object_id}/comments?fields=from,name,message,created_time&limit=100&access_token={ACCESS_TOKEN}"
-all_comments = []
+# Fetch comments with recursion for replies
+def fetch_comments(url, all_comments=[], parent_id=''):
+    print(f"Debug: Fetching from URL: {url}")
+    while url:
+        resp = requests.get(url)
+        data = resp.json()
+        print(f"Debug: Raw response = {data}")  # Full debug
+        if 'error' in data:
+            print("Graph API error (comments):", data['error']['message'])
+            raise SystemExit(1)
+        page_comments = data.get('data', [])
+        print(f"Debug: Found {len(page_comments)} comments in this page")
+        for comment in page_comments:
+            comment_data = {
+                'parent_id': parent_id,
+                'comment_id': comment.get('id', ''),
+                'name': (comment.get('from') or {}).get('name', ''),
+                'message': comment.get('message', ''),
+                'time': comment.get('created_time', '')
+            }
+            all_comments.append(comment_data)
+            # Recurse for replies — escape {name} → {{name}}
+            replies_url = f"https://graph.facebook.com/{API_VERSION}/{comment['id']}/comments?fields=from{{name}},message,created_time&limit=100&access_token={ACCESS_TOKEN}"
+            fetch_comments(replies_url, all_comments, comment['id'])
+        url = data.get('paging', {}).get('next')
+    return all_comments
 
-while url:
-    resp = requests.get(url)
-    data = resp.json()
-    if 'error' in data:
-        print("Graph API error (comments):", data['error']['message'])
-        print("Hint: Check token validity/permissions and that the post is on a Page.")
-        raise SystemExit(1)
-    page_comments = data.get('data', [])
-    all_comments.extend(page_comments)
-    url = data.get('paging', {}).get('next')
+# Fixed: Escape {name} → {{name}}
+base_url = f"https://graph.facebook.com/{API_VERSION}/{object_id}/comments?fields=from{{name}},message,created_time&limit=100&access_token={ACCESS_TOKEN}"
+all_comments = fetch_comments(base_url)
 
+print(f"Debug: Total comments/replies fetched: {len(all_comments)}")
 if not all_comments:
-    print("No comments found or not accessible.")
+    print("No comments found. But post exists and is public.")
+    print("→ Possible reasons:")
+    print("   1. No one has commented yet.")
+    print("   2. Comments are hidden or from blocked users.")
+    print("   3. Try commenting yourself to test.")
     raise SystemExit(0)
 
-def get_comments(comment):
-    return {
-        'name': (comment.get('from') or {}).get('name', ''),
-        'message': comment.get('message', ''),
-        'time': comment.get('created_time', '')
-    }
-
-excel_data = [get_comments(c) for c in all_comments]
-df = pd.DataFrame(excel_data)
-df.to_excel('comments.xlsx', index=False)
-print(f"Saved {len(excel_data)} comments to comments.xlsx")
+df = pd.DataFrame(all_comments)
+df.to_excel('comments_and_replies.xlsx', index=False)
+print(f"Saved {len(all_comments)} comments and replies to comments_and_replies.xlsx")
